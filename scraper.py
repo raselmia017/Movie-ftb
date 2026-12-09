@@ -16,6 +16,11 @@ BASE_SERVERS = [
 
 REFERER_URL = "http://103.203.93.2/"
 OUTPUT_FILE = "movies.json"
+ID_MAP_FILE = "movie_ids.json"  # permanent map: video link -> app id (used for deep links)
+# App ids are sequential numbers starting at 300001. They never start with "1"
+# (custom list) or "2" (movie_capture playlist), so ids never clash across playlists.
+APP_ID_START = 300001
+RESERVED_ID_PREFIXES = ("1", "2")
 MAX_WORKERS = 10
 BD_TZ = pytz.timezone("Asia/Dhaka")
 
@@ -127,6 +132,42 @@ def crawl_category(base_url, category_name):
                 collected_movies.append(res)
     return collected_movies
 
+def parse_date(value):
+    try:
+        return datetime.strptime((value or "").strip(), "%d-%b-%Y %I:%M:%S%p")
+    except ValueError:
+        return datetime.min
+
+def movie_key(movie):
+    # The video link (without the Referer part) identifies a movie
+    return movie["link"].split("|", 1)[0]
+
+def assign_app_ids(movies):
+    """Gives every movie a permanent sequential app id. The map is never shrunk,
+    so a movie keeps its id forever. New movies get the next numbers, oldest first."""
+    ids = {}
+    next_id = APP_ID_START
+    if os.path.exists(ID_MAP_FILE):
+        with open(ID_MAP_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        ids = {str(k): str(v) for k, v in (data.get("ids") or {}).items()}
+        next_id = int(data.get("next_id") or APP_ID_START)
+    if ids:
+        next_id = max(next_id, max(int(v) for v in ids.values()) + 1)
+    new_movies = [m for m in movies if movie_key(m) not in ids]
+    new_movies.sort(key=lambda m: (parse_date(m.get("date")), movie_key(m)))
+    for m in new_movies:
+        nid = str(next_id)
+        if nid.startswith(RESERVED_ID_PREFIXES):
+            raise RuntimeError(f"App id {nid} starts with a reserved prefix")
+        ids[movie_key(m)] = nid
+        next_id += 1
+    for i, m in enumerate(movies):
+        movies[i] = {"id": ids[movie_key(m)], **m}
+    with open(ID_MAP_FILE, "w", encoding="utf-8") as f:
+        json.dump({"next_id": next_id, "ids": ids}, f, ensure_ascii=False, indent=0, sort_keys=True)
+    print(f"App ids: {len(new_movies)} new, {len(ids)} total, next id {next_id}")
+
 def main():
     print("=== Movie Scraping Started ===")
     all_movies = []
@@ -141,6 +182,7 @@ def main():
                         seen_links.add(m["link"])
                         all_movies.append(m)
     all_movies.sort(key=lambda x: x.get("date", ""), reverse=True)
+    assign_app_ids(all_movies)
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(all_movies, f, ensure_ascii=False, indent=2)
     print(f"Total {len(all_movies)} movies saved to {OUTPUT_FILE}")
